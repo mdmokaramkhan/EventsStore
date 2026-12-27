@@ -89,6 +89,9 @@ CREATE TABLE IF NOT EXISTS funnels (
   UNIQUE (app_id, name)
 );
 
+-- ES-004: a user's devices, for their journey.
+CREATE INDEX IF NOT EXISTS identities_app_user ON identities (app_id, user_id);
+
 CREATE OR REPLACE FUNCTION es_flatten(doc json) RETURNS TABLE (key text, value text)
 LANGUAGE sql IMMUTABLE AS $$
   WITH RECURSIVE t(k, v) AS (

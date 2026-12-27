@@ -36,6 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useAuth } from "@/components/auth";
+import { ViewJourney } from "@/components/journey-shared";
 import { Shell } from "@/components/shell";
 import { EmptyState, ErrorAlert, useDebounced } from "@/components/shared";
 import {
@@ -704,7 +705,11 @@ export function EventsDashboard() {
                         <TableRow className="bg-muted/30 hover:bg-muted/30">
                           <TableCell />
                           <TableCell colSpan={colSpan - 1} className="whitespace-normal">
-                            <div className="mb-1 font-mono text-xs text-muted-foreground">id: {r.id}</div>
+                            {/* Not pushed right: the row is as wide as the table, past the window. */}
+                            <div className="mb-1 flex flex-wrap items-center gap-3">
+                              <div className="font-mono text-xs text-muted-foreground">id: {r.id}</div>
+                              <ViewJourney event={r} />
+                            </div>
                             <pre className="overflow-auto rounded-lg border bg-background p-3 font-mono text-xs">
                               {JSON.stringify(r.body, null, 2)}
                             </pre>

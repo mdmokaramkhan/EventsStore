@@ -179,6 +179,11 @@ Every route needs a sign-in except `POST /event`, `POST /auth/login` and `POST /
 | POST | `/funnel/dropped` | the same plus `step` (the step not reached) and `cursor` → `{ total, people: [{ id, kind, reachedAt, platform }], next }`, 100 a page |
 | GET | `/app/:id/event-names` | event names of the last 90 days → `[{ name, count }]`, at most 1,000 |
 | GET | `/app/:id/properties?event=` | property keys of the newest 5,000 events of that name → `{ sampled, keys: [{ key, count }] }` |
+| GET | `/journey/find?appId=&id=` | a user ID or device ID → `{ matches: [{ kind, id, lastEventAt, viaDevice, users }] }` |
+| GET | `/journey/person?appId=&kind=&id=` | `kind` is `user` or `device` → `{ kind, id, firstEventAt, lastEventAt, events, sessions, devices, deviceCount, users, userCount }`; `404` |
+| GET | `/journey/sessions?appId=&kind=&id=&cursor=` | 10 sessions, newest first, each with its oldest 100 events → `{ sessions, next }`; `404` |
+| GET | `/journey/session-events?appId=&kind=&id=&cursor=` | the next 100 events of a session, `cursor` = its `more` → `{ items, more }` |
+| POST | `/journey/paths` | `{ appId, start, range, depth }` (`depth` 2-6, default 4; `range` default `last30`) → `{ from, to, clamped, started, stoppedAtOnce, lastEvent, paths, other }` |
 
 ### Funnels
 
@@ -186,6 +191,13 @@ Every route needs a sign-in except `POST /event`, `POST /auth/login` and `POST /
 - `range`: `{ "preset": "last7" | "last30" | "last90" }` or `{ "preset": "custom", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD" }`. Days are India time; nothing older than 90 days counts.
 - A person is the `userId`. An event with only a `deviceId` belongs to the user of that device when exactly one user was ever seen on it, otherwise to the device.
 - A funnel too large to calculate in 30 seconds answers `422`; try fewer days.
+
+### Journeys and paths
+
+- A person is found the same way as in funnels. A device with exactly one user is that user.
+- A session is one `sessionId` on one device (a 24-hour quiet gap starts a new one), or, without a `sessionId`, events on one device less than 30 minutes apart.
+- Paths follow each person from their first `start` event to the end of that session, at most 24 hours. The same name in a row counts once; the 10 most common paths are listed.
+- Only events of the last 90 days. Like funnels, these answer `422` when 30 seconds are not enough.
 
 A stored event:
 

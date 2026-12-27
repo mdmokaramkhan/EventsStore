@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ConfirmDialog, NameDialog } from "@/components/funnel-dialogs";
 import { FunnelResults, ResultsSkeleton, StepNumber } from "@/components/funnel-results";
+import { useJourney } from "@/components/journey-context";
 import { Shell } from "@/components/shell";
 import { EmptyState, ErrorAlert, Field, shortDate, useDebounced, useLoad } from "@/components/shared";
 import { api, ApiError, errorMessage, isOffline } from "@/lib/events";
@@ -19,7 +20,7 @@ import { funnelApi, type Funnel, type FunnelQuery, type FunnelResult, type Funne
 
 const MAX_STEPS = 8;
 const MAX_NAMES = 1000; // the API lists no more than this
-const RANGES = [
+export const RANGES = [
   { value: "last7", label: "Last 7 days" },
   { value: "last30", label: "Last 30 days" },
   { value: "last90", label: "Last 90 days" },
@@ -81,7 +82,7 @@ const snapshot = (d: Draft) =>
   ]);
 
 /** A day in India, `daysAgo` before today, as YYYY-MM-DD. */
-const indiaDay = (daysAgo: number) => new Date(Date.now() + 5.5 * 3_600_000 - daysAgo * 86_400_000).toISOString().slice(0, 10);
+export const indiaDay =(daysAgo: number) => new Date(Date.now() + 5.5 * 3_600_000 - daysAgo * 86_400_000).toISOString().slice(0, 10);
 
 function check(d: Draft) {
   const value = Number(d.value);
@@ -115,6 +116,7 @@ export function FunnelBuilder({ funnel, onBack, onGone }: { funnel: Funnel | nul
   const [busy, setBusy] = useState(false);
   const [run, setRun] = useState<Run | null>(null);
   const [tick, setTick] = useState(0);
+  const { openPerson } = useJourney();
   const close = () => setDialog(null);
   const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
 
@@ -193,6 +195,13 @@ export function FunnelBuilder({ funnel, onBack, onGone }: { funnel: Funnel | nul
     else go();
   }
 
+  function toPerson(kind: "user" | "device", id: string) {
+    const name = saved?.name;
+    // Leaving unsaved changes goes back to the list, so that is what the way back says.
+    const label = dirty || !name ? "Funnels" : /funnel$/i.test(name) ? name : `${name} funnel`;
+    leave(() => openPerson({ appId: draft.appId, kind, id, from: { label, href: "/funnels" } }));
+  }
+
   function failed(e: Error) {
     if (isGone(e)) onGone();
     else toast.error(errorMessage(e));
@@ -266,7 +275,7 @@ export function FunnelBuilder({ funnel, onBack, onGone }: { funnel: Funnel | nul
   }
 
   const chooseApp = (appId: string) => set({ appId, steps: [step(), step()], key: "" });
-  const noEvents = !!names && !names.length && !first;
+  const noEvents = !!draft.appId && !!names && !names.length && !first;
   const stepsOff = !draft.appId || noEvents;
   const missing = names && names.length < MAX_NAMES ? [...new Set(draft.steps.map((s) => s.name).filter((n) => n && !names.some((e) => e.name === n)))] : [];
   const foldable = !!saved && !dirty && !editing;
@@ -441,7 +450,7 @@ export function FunnelBuilder({ funnel, onBack, onGone }: { funnel: Funnel | nul
       </>
     );
   else if (!current?.data) results = <ResultsSkeleton />;
-  else results = <FunnelResults result={current.data} query={current.query} updating={!fresh} />;
+  else results = <FunnelResults result={current.data} query={current.query} updating={!fresh} onOpenPerson={toPerson} />;
 
   // Found while drawing, so it is told to the parent from an effect.
   useEffect(() => {
@@ -566,7 +575,7 @@ export function FunnelBuilder({ funnel, onBack, onGone }: { funnel: Funnel | nul
 const count = (n: number) => n.toLocaleString("en-IN");
 
 /** A select with a search box over the app's event names. */
-function EventPicker({ label, appName, value, names, failed, onChange }: {
+export function EventPicker({ label, appName, value, names, failed, onChange }: {
   label: string;
   appName: string;
   value: string;

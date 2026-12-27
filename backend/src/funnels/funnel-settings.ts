@@ -39,7 +39,7 @@ const isDate = (v: unknown): v is string =>
   // 30 February would roll over to March.
   new Date(`${v}T00:00:00Z`).toJSON()?.startsWith(v) === true;
 
-function readRange(v: unknown): FunnelSettings['range'] {
+export function readRange(v: unknown): FunnelSettings['range'] {
   const preset = (v as any)?.preset;
   if (preset === 'last7' || preset === 'last30' || preset === 'last90') {
     readObject(v, ['preset'], 'range');
@@ -82,6 +82,10 @@ export function readSettings(body: Record<string, unknown>): FunnelSettings {
 }
 
 export const windowSeconds = ({ value, unit }: FunnelSettings['window']) => value * UNIT_SECONDS[unit];
+
+/** The start of the earliest day any report reads: today - 90, India time. */
+export const earliestStart = (now = Date.now()) =>
+  readDays({ preset: 'custom', from: '0001-01-01', to: '9000-01-01' }, now).start;
 
 /** The India-time days a range covers, and the instants they start and end. */
 export function readDays(range: FunnelSettings['range'], now = Date.now()) {

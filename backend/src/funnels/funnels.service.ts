@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Me } from '../auth/access.js';
 import { Db } from '../db/db.service.js';
 import { isUuid, readParams } from '../events/search-query.js';
-import { readDays, readObject, readSettings, readText, SETTING_FIELDS, type FunnelSettings } from './funnel-settings.js';
+import { earliestStart, readDays, readObject, readSettings, readText, SETTING_FIELDS, type FunnelSettings } from './funnel-settings.js';
 import { DROPPED_PAGE, droppedSql, runSql, type Cursor } from './funnel-sql.js';
 
 export interface Funnel extends FunnelSettings {
@@ -193,12 +193,11 @@ export class FunnelsService {
   /** Event names since the earliest day a funnel can use, most frequent first. */
   async eventNames(appId: string, me: Me, gone: AbortSignal) {
     await this.checkPathApp(appId, me);
-    const { start } = readDays({ preset: 'last90' }, Date.now() - 86_400_000);
     // Reads every event of the last 90 days, so it runs like a report.
     const { rows } = await this.db.report(
       `SELECT name, count(*)::int AS count FROM events WHERE app_id = $1 AND occurred_at >= $2
       GROUP BY name ORDER BY count(*) DESC, name COLLATE "C" LIMIT 1000`,
-      [appId, start],
+      [appId, earliestStart()],
       gone,
     );
     return rows as { name: string; count: number }[];

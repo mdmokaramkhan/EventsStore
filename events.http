@@ -191,6 +191,25 @@ GET {{host}}/funnel
 DELETE {{host}}/funnel/REPLACE_WITH_FUNNEL_ID
 Origin: {{origin}}
 
+### Journey: find a person by user ID or device ID
+GET {{host}}/journey/find?appId=REPLACE_WITH_APP_ID&id=device-001
+
+### Journey: summary (kind is user or device, from "find")
+GET {{host}}/journey/person?appId=REPLACE_WITH_APP_ID&kind=device&id=device-001
+
+### Journey: their sessions
+GET {{host}}/journey/sessions?appId=REPLACE_WITH_APP_ID&kind=device&id=device-001
+
+### Journey: more events of one session (cursor = that session's "more")
+GET {{host}}/journey/session-events?appId=REPLACE_WITH_APP_ID&kind=device&id=device-001&cursor=REPLACE_WITH_MORE
+
+### Common paths after an event
+POST {{host}}/journey/paths
+Content-Type: application/json
+Origin: {{origin}}
+
+{ "appId": "REPLACE_WITH_APP_ID", "start": "app_open", "range": { "preset": "last30" }, "depth": 4 }
+
 ### Sign out
 POST {{host}}/auth/logout
 Origin: {{origin}}

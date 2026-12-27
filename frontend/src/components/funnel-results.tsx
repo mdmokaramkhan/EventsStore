@@ -36,7 +36,12 @@ export function ResultsSkeleton() {
 }
 
 /** `query` is what `result` answers, which may be older than the form. */
-export function FunnelResults({ result, query, updating }: { result: FunnelResult; query: FunnelQuery; updating: boolean }) {
+export function FunnelResults({ result, query, updating, onOpenPerson }: {
+  result: FunnelResult;
+  query: FunnelQuery;
+  updating: boolean;
+  onOpenPerson: (kind: "user" | "device", id: string) => void;
+}) {
   const [dropped, setDropped] = useState<{ step: number; query: FunnelQuery } | null>(null);
   const steps = result.steps;
   const entered = steps[0].people;
@@ -121,7 +126,16 @@ export function FunnelResults({ result, query, updating }: { result: FunnelResul
         )}
         <p className="text-xs text-muted-foreground">People who entered in the last day may still finish.</p>
       </div>
-      {dropped && <WhoDropped {...dropped} onClose={() => setDropped(null)} />}
+      {dropped && (
+        <WhoDropped
+          {...dropped}
+          onClose={() => setDropped(null)}
+          onOpenPerson={(kind, id) => {
+            setDropped(null);
+            onOpenPerson(kind, id);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -181,7 +195,12 @@ function SplitTable({ groups, steps, label }: { groups: FunnelGroup[]; steps: Fu
 const reached = (iso: string) => new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true });
 
 /** The people who reached the step before `step` and not `step`, a page at a time. */
-function WhoDropped({ step, query, onClose }: { step: number; query: FunnelQuery; onClose: () => void }) {
+function WhoDropped({ step, query, onClose, onOpenPerson }: {
+  step: number;
+  query: FunnelQuery;
+  onClose: () => void;
+  onOpenPerson: (kind: "user" | "device", id: string) => void;
+}) {
   const [list, setList] = useState<DroppedPage | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [want, setWant] = useState<{ cursor: string | null; tick: number }>({ cursor: null, tick: 0 });
@@ -213,6 +232,17 @@ function WhoDropped({ step, query, onClose }: { step: number; query: FunnelQuery
   const platform = (p: string | null) => p ?? "Not set";
   const kind = (k: "user" | "device") => <Badge variant="secondary">{k === "user" ? "User" : "Device only"}</Badge>;
 
+  const link = (p: { kind: "user" | "device"; id: string }) => (
+    <button
+      type="button"
+      className="max-w-full truncate rounded-sm font-mono text-xs underline underline-offset-2 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      title={p.id}
+      onClick={() => onOpenPerson(p.kind, p.id)}
+    >
+      {p.id}
+    </button>
+  );
+
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-2xl">
@@ -221,7 +251,7 @@ function WhoDropped({ step, query, onClose }: { step: number; query: FunnelQuery
             {list ? `${count(list.total)} ${people(list.total)} dropped before ${target}` : `Dropped before ${target}`}
           </DialogTitle>
           <DialogDescription className="break-words">
-            Did {before}, then not {target} within {within}.
+            Did {before}, then not {target} within {within}. Open a person to see what they did.
           </DialogDescription>
         </DialogHeader>
 
@@ -240,9 +270,7 @@ function WhoDropped({ step, query, onClose }: { step: number; query: FunnelQuery
                 {list.people.map((p) => (
                   <li key={`${p.kind} ${p.id}`} className="flex flex-col gap-1 border-b px-4 py-3">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="min-w-0 truncate font-mono text-xs" title={p.id}>
-                        {p.id}
-                      </span>
+                      <span className="flex min-w-0">{link(p)}</span>
                       {kind(p.kind)}
                     </div>
                     <div className="text-xs text-muted-foreground">
@@ -264,8 +292,8 @@ function WhoDropped({ step, query, onClose }: { step: number; query: FunnelQuery
                   <TableBody>
                     {list.people.map((p) => (
                       <TableRow key={`${p.kind} ${p.id}`}>
-                        <TableCell className="max-w-52 truncate pl-4 font-mono text-xs" title={p.id}>
-                          {p.id}
+                        <TableCell className="max-w-52 pl-4">
+                          <span className="flex min-w-0">{link(p)}</span>
                         </TableCell>
                         <TableCell>{kind(p.kind)}</TableCell>
                         <TableCell>{reached(p.reachedAt)}</TableCell>

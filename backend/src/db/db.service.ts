@@ -54,7 +54,12 @@ export class Db implements OnModuleDestroy {
    * For calculations that read many rows. Running out of time is 422, not "database down".
    * `gone` aborts when the caller disconnects, so its query doesn't hold up others.
    */
-  async report<T extends pg.QueryResultRow = any>(sql: string, params: unknown[], gone: AbortSignal): Promise<pg.QueryResult<T>> {
+  async report<T extends pg.QueryResultRow = any>(
+    sql: string,
+    params: unknown[],
+    gone: AbortSignal,
+    tooSlow = 'Could not calculate the funnel. It may be too large; try fewer days.',
+  ): Promise<pg.QueryResult<T>> {
     try {
       await this.ready();
       return await this.cancellable<T>(sql, params, gone);
@@ -64,7 +69,7 @@ export class Db implements OnModuleDestroy {
       // 57014 is the statement time limit; the others are the client's own limits.
       if (err.code === '57014' || /timeout/i.test(err.code ? '' : err.message)) {
         this.logger.warn('db_report_timeout');
-        throw new UnprocessableEntityException('Could not calculate the funnel. It may be too large; try fewer days.');
+        throw new UnprocessableEntityException(tooSlow);
       }
       return this.fail(err);
     }
