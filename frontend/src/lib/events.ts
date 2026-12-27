@@ -127,7 +127,7 @@ async function confirmAccount() {
   throw new ApiError("The signed-in account changed. Nothing was sent.", 0);
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (init?.method && !path.startsWith("/auth/")) await confirmAccount();
   const res = await fetch(`${API}${path}`, { ...init, credentials: "include" });
   if (!res.ok) {
@@ -141,9 +141,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.status === 204 ? (undefined as T) : res.json();
 }
 
-const read = <T>(path: string, signal?: AbortSignal) => request<T>(path, { cache: "no-store", signal });
+export const read = <T>(path: string, signal?: AbortSignal) => request<T>(path, { cache: "no-store", signal });
 
-const send = <T>(method: "POST" | "PUT", path: string, body?: unknown) =>
+export const send = <T>(method: "POST" | "PUT", path: string, body?: unknown) =>
   request<T>(path, {
     method,
     headers: body === undefined ? undefined : { "content-type": "application/json" },

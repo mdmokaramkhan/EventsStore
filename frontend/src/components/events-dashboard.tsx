@@ -37,7 +37,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useAuth } from "@/components/auth";
 import { Shell } from "@/components/shell";
-import { EmptyState, ErrorAlert } from "@/components/shared";
+import { EmptyState, ErrorAlert, useDebounced } from "@/components/shared";
 import {
   api,
   ApiError,
@@ -841,15 +841,6 @@ function deleteWords(confirm: Confirm, { selected, stored, app, isAdmin }: { sel
         : `This permanently deletes all ${stored} stored events of ${app ?? "your apps"}, not only those matching your search and filters.`,
     button: "Clear all",
   };
-}
-
-function useDebounced<T>(value: T, ms: number) {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(value), ms);
-    return () => clearTimeout(t);
-  }, [value, ms]);
-  return debounced;
 }
 
 function SortHead({ label, by, sort, onSort }: { label: string; by: Sort["by"]; sort: Sort; onSort: (by: Sort["by"]) => void }) {

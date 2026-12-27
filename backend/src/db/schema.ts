@@ -78,6 +78,17 @@ ALTER TABLE apps ADD COLUMN IF NOT EXISTS owner_id uuid NOT NULL DEFAULT '000000
 ALTER TABLE apps DROP CONSTRAINT IF EXISTS apps_name_key;
 CREATE UNIQUE INDEX IF NOT EXISTS apps_owner_name ON apps (owner_id, name);
 
+-- ES-003: saved funnels. The owner is the app's owner.
+CREATE TABLE IF NOT EXISTS funnels (
+  id uuid PRIMARY KEY,
+  app_id uuid NOT NULL REFERENCES apps (id),
+  name text NOT NULL,
+  settings jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (app_id, name)
+);
+
 CREATE OR REPLACE FUNCTION es_flatten(doc json) RETURNS TABLE (key text, value text)
 LANGUAGE sql IMMUTABLE AS $$
   WITH RECURSIVE t(k, v) AS (

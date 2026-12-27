@@ -137,6 +137,60 @@ Origin: {{origin}}
 DELETE {{host}}/event
 Origin: {{origin}}
 
+### Funnel: event names to pick steps from (replace the app id, from "List apps")
+GET {{host}}/app/REPLACE_WITH_APP_ID/event-names
+
+### Funnel: property keys to split by
+GET {{host}}/app/REPLACE_WITH_APP_ID/properties?event=app_open
+
+### Funnel: calculate without saving
+POST {{host}}/funnel/run
+Content-Type: application/json
+Origin: {{origin}}
+
+{
+  "appId": "REPLACE_WITH_APP_ID",
+  "steps": ["app_open", "checkout_started"],
+  "range": { "preset": "last30" },
+  "window": { "value": 1, "unit": "days" },
+  "split": { "by": "platform" }
+}
+
+### Funnel: who did not reach step 2
+POST {{host}}/funnel/dropped
+Content-Type: application/json
+Origin: {{origin}}
+
+{
+  "appId": "REPLACE_WITH_APP_ID",
+  "steps": ["app_open", "checkout_started"],
+  "range": { "preset": "last30" },
+  "window": { "value": 1, "unit": "days" },
+  "split": null,
+  "step": 2
+}
+
+### Funnel: save
+POST {{host}}/funnel
+Content-Type: application/json
+Origin: {{origin}}
+
+{
+  "name": "Checkout",
+  "appId": "REPLACE_WITH_APP_ID",
+  "steps": ["app_open", "checkout_started"],
+  "range": { "preset": "last30" },
+  "window": { "value": 1, "unit": "days" },
+  "split": null
+}
+
+### Funnel: list saved ones
+GET {{host}}/funnel
+
+### Funnel: delete (replace the funnel id)
+DELETE {{host}}/funnel/REPLACE_WITH_FUNNEL_ID
+Origin: {{origin}}
+
 ### Sign out
 POST {{host}}/auth/logout
 Origin: {{origin}}

@@ -170,6 +170,22 @@ Every route needs a sign-in except `POST /event`, `POST /auth/login` and `POST /
 | PUT | `/user/:id/password` | admin: `{ password }` → `204`, signs them out |
 | POST | `/user/:id/remove-access` | admin: block and sign out; apps, events and keys stay |
 | POST | `/user/:id/restore-access` | admin: allow sign-in again |
+| GET | `/funnel` | my saved funnels, newest change first → `[{ id, name, appId, appName, updatedAt, steps, range, window, split }]` |
+| GET | `/funnel/:id` | one funnel |
+| POST | `/funnel` | `{ name, appId, steps, range, window, split }` → `201` the funnel; `409` name taken in this app |
+| PUT | `/funnel/:id` | `{ name, steps, range, window, split }` → the funnel; the app can't change |
+| DELETE | `/funnel/:id` | `204` |
+| POST | `/funnel/run` | `{ appId, steps, range, window, split }` → `{ from, to, clamped, steps: [{ name, people }], groups }`; saves nothing |
+| POST | `/funnel/dropped` | the same plus `step` (the step not reached) and `cursor` → `{ total, people: [{ id, kind, reachedAt, platform }], next }`, 100 a page |
+| GET | `/app/:id/event-names` | event names of the last 90 days → `[{ name, count }]`, at most 1,000 |
+| GET | `/app/:id/properties?event=` | property keys of the newest 5,000 events of that name → `{ sampled, keys: [{ key, count }] }` |
+
+### Funnels
+
+- `steps`: 2-8 event names. `window`: `{ "value": 1, "unit": "days" }`, 1 minute to 90 days. `split`: `null`, `{ "by": "platform" }`, `{ "by": "appVersion" }` or `{ "by": "property", "key": "source" }`.
+- `range`: `{ "preset": "last7" | "last30" | "last90" }` or `{ "preset": "custom", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD" }`. Days are India time; nothing older than 90 days counts.
+- A person is the `userId`. An event with only a `deviceId` belongs to the user of that device when exactly one user was ever seen on it, otherwise to the device.
+- A funnel too large to calculate in 30 seconds answers `422`; try fewer days.
 
 A stored event:
 

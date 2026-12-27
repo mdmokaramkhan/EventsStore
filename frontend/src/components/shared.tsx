@@ -129,23 +129,34 @@ export function CopyValue({ label, value }: { label: string; value: string }) {
   );
 }
 
+export function useDebounced<T>(value: T, ms: number) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return debounced;
+}
+
 /** Loads a list, and again after `reload`. A failed reload keeps what was there. */
 export function useLoad<T>(load: (signal: AbortSignal) => Promise<T>) {
-  const [state, setState] = useState<{ data?: T; error?: Error }>({});
+  const [state, setState] = useState<{ data?: T; error?: Error; load?: typeof load }>({});
   const [tick, setTick] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     load(controller.signal).then(
       (data) => {
-        if (!controller.signal.aborted) setState({ data });
+        if (!controller.signal.aborted) setState({ data, load });
       },
       (error: Error) => {
-        if (!controller.signal.aborted) setState((s) => ({ data: s.data, error }));
+        if (!controller.signal.aborted) setState((s) => ({ data: s.data, error, load }));
       },
     );
     return () => controller.abort();
   }, [load, tick]);
-  return { ...state, reload: () => setTick((n) => n + 1) };
+  // An error from before `load` changed says nothing about what is being loaded now.
+  const error = state.load === load ? state.error : undefined;
+  return { data: state.data, error, reload: () => setTick((n) => n + 1) };
 }
 
 export interface ListRow {

@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
@@ -11,19 +12,25 @@ import { isOffline } from "@/lib/events";
 
 const TABS = [
   { name: "Events", href: "/" },
+  { name: "Funnels", href: "/funnels" },
   { name: "Apps", href: "/apps" },
   { name: "Users", href: "/users", admin: true },
 ] as const;
 
 /** The header every page shares. Below `lg` the links move to a second row. */
-export function Shell({ tab, error, connected, actions, children }: {
+export function Shell({ tab, error, connected, actions, onLeave, onCurrentTab, children }: {
   tab: (typeof TABS)[number]["name"];
   error: Error | null | undefined;
   connected: boolean;
   actions?: ReactNode;
+  /** Set while there is unsaved work: it decides whether `go` happens. */
+  onLeave?: (go: () => void) => void;
+  /** For a page with views of its own: its link goes back to the first one. */
+  onCurrentTab?: () => void;
   children: ReactNode;
 }) {
   const { me, signOut } = useAuth();
+  const router = useRouter();
   const state = error ? (isOffline(error) ? "Offline" : "Error") : connected ? "Connected" : "Connecting…";
 
   return (
@@ -39,7 +46,8 @@ export function Shell({ tab, error, connected, actions, children }: {
             }`}
           >
             <span className={`size-1.5 rounded-full ${error ? "bg-destructive" : connected ? "bg-emerald-500" : "bg-muted-foreground"}`} />
-            {state}
+            {/* Five items don't fit a phone beside the word. */}
+            <span className={me.isAdmin ? "max-sm:sr-only" : undefined}>{state}</span>
           </span>
           <div className="order-1 flex gap-1 lg:order-2">
             {TABS.filter((t) => !("admin" in t) || me.isAdmin).map((t) => (
@@ -47,6 +55,14 @@ export function Shell({ tab, error, connected, actions, children }: {
                 key={t.name}
                 href={t.href}
                 aria-current={t.name === tab ? "page" : undefined}
+                onNavigate={(e) => {
+                  if (!onLeave) {
+                    if (t.name === tab) onCurrentTab?.();
+                    return;
+                  }
+                  e.preventDefault();
+                  onLeave(() => router.push(t.href));
+                }}
                 className="inline-flex h-7 items-center rounded-lg px-2.5 text-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 aria-[current=page]:bg-muted aria-[current=page]:text-foreground"
               >
                 {t.name}
@@ -70,7 +86,7 @@ export function Shell({ tab, error, connected, actions, children }: {
                 </div>
               </div>
               <div className="my-1 h-px bg-border" />
-              <MenuItem onClick={() => void signOut()}>Sign out</MenuItem>
+              <MenuItem onClick={() => (onLeave ? onLeave(() => void signOut()) : void signOut())}>Sign out</MenuItem>
             </MenuContent>
           </Menu>
         </div>
