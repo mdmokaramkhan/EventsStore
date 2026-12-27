@@ -1,9 +1,11 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
@@ -32,27 +34,42 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, FIXED_COLUMNS, fixedKey, flatten, isFixedKey, matchesFilter, OPERATORS, type FieldFilter, type Operator, type StoredEvent } from "@/lib/events";
+import {
+  api,
+  FIXED_COLUMNS,
+  fixedKey,
+  flatten,
+  isFixedKey,
+  OPERATORS,
+  type App,
+  type FieldFilter,
+  type FieldList,
+  type Operator,
+  type SearchResult,
+  type StoredEvent,
+} from "@/lib/events";
 
 const PAGE_SIZES = [10, 25, 50, 100];
+const ALL_APPS = "all";
+const MAX_FILTERS = 20;
 let filterSeq = 0;
 
-type Row = StoredEvent & { flat: Record<string, string>; search: string };
+type Row = StoredEvent & { flat: Record<string, string> };
+type Sort = { by: "createdAt" | "occurredAt"; order: "asc" | "desc" };
+/** The last answer of `/event/search`, with the request it belongs to. */
+type Result = { request: string; query: string; appId: string; data?: SearchResult; error?: Error };
 
 export function EventsDashboard() {
-  const [events, setEvents] = useState<StoredEvent[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
+  const [appId, setAppId] = useState(""); // "" = all apps
+  const [apps, setApps] = useState<App[]>([]);
   const [search, setSearch] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [filters, setFilters] = useState<FieldFilter[]>([]);
-  const [sortDesc, setSortDesc] = useState(true);
-  const [columns, setColumns] = useState<string[]>([]);
-  const [columnsTouched, setColumnsTouched] = useState(false);
+  const [sort, setSort] = useState<Sort>({ by: "createdAt", order: "desc" });
+  const [pickedColumns, setPickedColumns] = useState<string[] | null>(null);
   const [pageSize, setPageSize] = useState(25);
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [columnsOpen, setColumnsOpen] = useState(false);
@@ -60,95 +77,170 @@ export function EventsDashboard() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [newBody, setNewBody] = useState('{\n  "type": "example"\n}');
+  const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async (silent = false) => {
-    try {
-      setEvents(await api.list());
-      setError(null);
-    } catch (e) {
-      setError(`Could not reach the backend (${(e as Error).message}). Is it running on port 4000?`);
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
+  const [result, setResult] = useState<Result | null>(null);
+  const [fieldList, setFieldList] = useState<(FieldList & { appId: string }) | null>(null);
+  const [metaError, setMetaError] = useState<Error | null>(null);
+  const [tick, setTick] = useState(0); // reloads the events
+  const [metaTick, setMetaTick] = useState(0); // reloads the apps and the field list
+
+  // A failed apps or field-list load gets one retry after a search succeeds; a failed search re-arms it.
+  const metaRetry = useRef<"none" | "due" | "used">("none");
+
+  // What is typed waits 300 ms before it is sent.
+  const typed = new URLSearchParams();
+  if (search.trim()) typed.set("search", search.trim());
+  if (from) typed.set("from", new Date(from).toISOString());
+  if (to) typed.set("to", new Date(to).toISOString());
+  if (filters.length) typed.set("filters", JSON.stringify(filters.map(({ key, op, value }) => ({ key, op, value }))));
+  const typedQuery = useDebounced(typed.toString(), 300);
+
+  const params = new URLSearchParams(typedQuery);
+  if (appId) params.set("appId", appId);
+  params.set("page", String(page));
+  params.set("pageSize", String(pageSize));
+  params.set("sort", sort.by);
+  params.set("order", sort.order);
+  const query = params.toString();
+  const request = `${tick} ${query}`;
+  const fetching = result?.request !== request;
 
   useEffect(() => {
-    load();
-  }, [load]);
+    const controller = new AbortController();
+    api.search(query, controller.signal).then(
+      (data) => {
+        if (controller.signal.aborted) return;
+        if (metaRetry.current === "due") {
+          metaRetry.current = "used";
+          setMetaTick((n) => n + 1);
+        }
+        // The page is past the end, for example after deleting its last rows.
+        if (!data.items.length && data.total && data.page > 1) setPage(Math.ceil(data.total / data.pageSize));
+        else setResult({ request, query, appId, data });
+      },
+      (error: Error) => {
+        if (controller.signal.aborted) return;
+        if (metaRetry.current === "used") metaRetry.current = "due";
+        // A failed reload keeps the rows; a failed new query must not show the old ones.
+        setResult((r) => ({ request, query, appId, error, data: r?.query === query ? r.data : undefined }));
+      },
+    );
+    return () => controller.abort();
+  }, [request, query, appId]);
 
+  // Live: the next reload starts 3 s after the last one finished.
   useEffect(() => {
-    if (!autoRefresh) return;
-    const t = setInterval(() => load(true), 3000);
-    return () => clearInterval(t);
-  }, [autoRefresh, load]);
+    if (!autoRefresh || fetching) return;
+    const t = setTimeout(() => setTick((n) => n + 1), 3000);
+    return () => clearTimeout(t);
+  }, [autoRefresh, fetching]);
 
-  const rows: Row[] = useMemo(
-    () =>
-      events.map((e) => ({
-        ...e,
-        flat: flatten(e.body),
-        search: `${e.id} ${JSON.stringify(e.body)}`.toLowerCase(),
-      })),
-    [events],
-  );
+  // Another app's rows and counts are never shown.
+  const current = result?.appId === appId ? result : null;
+  const data = current?.data;
+  const hasEvents = !!data?.stats.total;
 
-  const keyStats = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const r of rows) for (const k of Object.keys(r.flat)) counts.set(k, (counts.get(k) ?? 0) + 1);
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [rows]);
-  const allKeys = useMemo(() => keyStats.map(([k]) => k), [keyStats]);
+  // Not on every Live reload: it reads up to 5,000 events. `isEmpty` picks up the first ones.
+  const isEmpty = data?.stats.total === 0;
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([api.apps(controller.signal), api.fields(appId, controller.signal)]).then(
+      ([appList, fields]) => {
+        if (controller.signal.aborted) return;
+        setApps(appList);
+        setFieldList({ ...fields, appId });
+        setMetaError(null);
+        metaRetry.current = "none";
+      },
+      (error: Error) => {
+        if (controller.signal.aborted) return;
+        setMetaError(error);
+        if (metaRetry.current === "none") metaRetry.current = "due";
+      },
+    );
+    return () => controller.abort();
+  }, [appId, metaTick, isEmpty]);
 
+  const loadError = current?.error ?? metaError;
+  const offline = loadError instanceof TypeError; // fetch throws this when nothing answers
+  const errorText = loadError
+    ? offline
+      ? `Could not reach the backend (${loadError.message}). Is it running on port 4000?`
+      : loadError.message
+    : null;
+
+  const rows: Row[] = useMemo(() => (data?.items ?? []).map((e) => ({ ...e, flat: flatten(e.body) })), [data]);
+
+  const fields = fieldList?.appId === appId ? fieldList : null;
+  const allKeys = fields?.fields.map((f) => f.key) ?? [];
   // Default columns: the most common keys, until the user picks their own.
-  useEffect(() => {
-    if (!columnsTouched) setColumns(allKeys.filter((k) => !isFixedKey(k)).slice(0, 3));
-  }, [allKeys, columnsTouched]);
+  const columns = pickedColumns ?? allKeys.filter((k) => !isFixedKey(k)).slice(0, 3);
+  // A picked column stays in the picker even when the newest events no longer have it.
+  const columnChoices = [
+    ...(fields?.fields ?? []),
+    ...columns.filter((k) => !allKeys.includes(k)).map((key) => ({ key, count: 0 })),
+  ].filter((f) => !isFixedKey(f.key));
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const fromMs = from ? new Date(from).getTime() : -Infinity;
-    const toMs = to ? new Date(to).getTime() : Infinity;
-    const out = rows.filter((r) => {
-      const t = new Date(r.createdAt).getTime();
-      if (t < fromMs || t > toMs) return false;
-      if (q && !r.search.includes(q)) return false;
-      return filters.every((f) => matchesFilter(r.flat, f));
-    });
-    out.sort((a, b) => (sortDesc ? -1 : 1) * a.createdAt.localeCompare(b.createdAt));
-    return out;
-  }, [rows, search, from, to, filters, sortDesc]);
-
-  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, pageCount - 1);
-  const pageRows = filtered.slice(safePage * pageSize, (safePage + 1) * pageSize);
-  const allOnPageSelected = pageRows.length > 0 && pageRows.every((r) => selected.has(r.id));
+  const appItems = [{ value: ALL_APPS, label: "All apps" }, ...apps.map((a) => ({ value: a.id, label: a.name }))];
+  const appName = apps.find((a) => a.id === appId)?.name;
+  const total = data?.total ?? 0;
+  const storedTotal = data?.stats.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const allOnPageSelected = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const hasActiveFilters = !!(search || from || to || filters.length);
+  const colSpan = columns.length + FIXED_COLUMNS.length + 6;
+
+  function refresh() {
+    setTick((n) => n + 1);
+    setMetaTick((n) => n + 1);
+  }
+
+  function changeApp(value: string) {
+    setAppId(value === ALL_APPS ? "" : value);
+    setSelected(new Set());
+    setPage(1);
+  }
+
+  function toggleSort(by: Sort["by"]) {
+    setSort((s) => ({ by, order: s.by === by && s.order === "desc" ? "asc" : "desc" }));
+    setPage(1);
+  }
 
   function resetFilters() {
     setSearch("");
     setFrom("");
     setTo("");
     setFilters([]);
-    setPage(0);
+    setPage(1);
   }
 
   function updateFilter(id: number, patch: Partial<FieldFilter>) {
     setFilters((fs) => fs.map((f) => (f.id === id ? { ...f, ...patch } : f)));
-    setPage(0);
+    setPage(1);
+  }
+
+  function removeFilter(id: number) {
+    setFilters((fs) => fs.filter((f) => f.id !== id));
+    setPage(1);
   }
 
   function toggleColumn(key: string) {
-    setColumnsTouched(true);
-    setColumns((c) => (c.includes(key) ? c.filter((k) => k !== key) : [...c, key]));
+    setPickedColumns(columns.includes(key) ? columns.filter((k) => k !== key) : [...columns, key]);
   }
 
   async function run(action: () => Promise<unknown>, success: string) {
+    setBusy(true);
     try {
       await action();
       toast.success(success);
-      await load(true);
+      refresh();
+      return true;
     } catch (e) {
       toast.error((e as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -171,10 +263,10 @@ export function EventsDashboard() {
 
   const clearAll = () =>
     run(async () => {
-      await api.clear();
+      await api.clear(appId);
       setSelected(new Set());
       setConfirmClear(false);
-    }, "All events cleared");
+    }, appId ? `All events of ${appName} cleared` : "All events cleared");
 
   async function addEvent() {
     let parsed: unknown;
@@ -184,16 +276,14 @@ export function EventsDashboard() {
       toast.error("Body is not valid JSON");
       return;
     }
-    await run(() => api.create(parsed), "Event created");
-    setAddOpen(false);
+    if (await run(() => api.create(parsed), "Event created in the Default app")) setAddOpen(false);
   }
 
-  const last24h = events.filter((e) => Date.now() - new Date(e.createdAt).getTime() < 86_400_000).length;
-  const latest = events.reduce<string | null>((m, e) => (!m || e.createdAt > m ? e.createdAt : m), null);
+  const latest = data?.stats.latestAt;
   const stats = [
-    { label: "Total events", value: events.length, icon: Database },
-    { label: "Matching filters", value: filtered.length, icon: Filter },
-    { label: "Last 24 hours", value: last24h, icon: Clock },
+    { label: "Total events", value: data ? storedTotal : "—", icon: Database },
+    { label: "Matching filters", value: data ? total : "—", icon: Filter },
+    { label: "Last 24 hours", value: data ? data.stats.last24h : "—", icon: Clock },
     { label: "Latest event", value: latest ? timeAgo(latest) : "—", icon: Activity },
   ];
 
@@ -208,11 +298,13 @@ export function EventsDashboard() {
             <span className="font-semibold tracking-tight">Events Store</span>
             <span
               className={`ml-2 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${
-                error ? "text-destructive" : "text-muted-foreground"
+                errorText ? "text-destructive" : "text-muted-foreground"
               }`}
             >
-              <span className={`size-1.5 rounded-full ${error ? "bg-destructive" : "bg-emerald-500"}`} />
-              {error ? "Offline" : "Connected"}
+              <span
+                className={`size-1.5 rounded-full ${errorText ? "bg-destructive" : result ? "bg-emerald-500" : "bg-muted-foreground"}`}
+              />
+              {errorText ? (offline ? "Offline" : "Error") : result ? "Connected" : "Connecting…"}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -220,7 +312,7 @@ export function EventsDashboard() {
               <Checkbox checked={autoRefresh} onCheckedChange={(c) => setAutoRefresh(!!c)} />
               Live
             </label>
-            <Button variant="outline" size="sm" onClick={() => load(true)}>
+            <Button variant="outline" size="sm" onClick={refresh}>
               <RefreshCw /> Refresh
             </Button>
             <Button size="sm" onClick={() => setAddOpen(true)}>
@@ -231,9 +323,15 @@ export function EventsDashboard() {
       </header>
 
       <main className="flex min-h-0 flex-1 flex-col gap-3 p-3">
-        {error && (
-          <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
-            {error}
+        {errorText && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+          >
+            <span className="min-w-0 break-words">{errorText}</span>
+            <Button variant="outline" size="sm" onClick={refresh}>
+              Try again
+            </Button>
           </div>
         )}
 
@@ -253,15 +351,29 @@ export function EventsDashboard() {
           {/* Toolbar */}
           <div className="space-y-3 border-b p-4">
             <div className="flex flex-wrap items-center gap-2">
+              <Select items={appItems} value={appId || ALL_APPS} onValueChange={(v) => changeApp(v ?? ALL_APPS)}>
+                <SelectTrigger className="w-44" aria-label="App">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {appItems.map((a) => (
+                    <SelectItem key={a.value} value={a.value}>
+                      {a.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <div className="relative min-w-60 flex-1">
                 <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   className="pl-8"
                   value={search}
+                  maxLength={200}
+                  aria-label="Search events"
                   placeholder="Search id or anything in the body…"
                   onChange={(e) => {
                     setSearch(e.target.value);
-                    setPage(0);
+                    setPage(1);
                   }}
                 />
               </div>
@@ -272,7 +384,7 @@ export function EventsDashboard() {
                 value={from}
                 onChange={(e) => {
                   setFrom(e.target.value);
-                  setPage(0);
+                  setPage(1);
                 }}
               />
               <span className="text-sm text-muted-foreground">to</span>
@@ -283,19 +395,25 @@ export function EventsDashboard() {
                 value={to}
                 onChange={(e) => {
                   setTo(e.target.value);
-                  setPage(0);
+                  setPage(1);
                 }}
               />
               <Button
                 variant="outline"
-                disabled={!allKeys.length}
-                onClick={() =>
-                  setFilters((f) => [...f, { id: ++filterSeq, key: allKeys[0] ?? "", op: "contains", value: "" }])
-                }
+                disabled={!allKeys.length || filters.length >= MAX_FILTERS}
+                onClick={() => {
+                  setFilters((f) => [...f, { id: ++filterSeq, key: allKeys[0] ?? "", op: "contains", value: "" }]);
+                  setPage(1);
+                }}
               >
                 <Plus /> Filter
               </Button>
-              <Button variant="outline" disabled={!allKeys.length} onClick={() => setColumnsOpen((o) => !o)}>
+              <Button
+                variant="outline"
+                disabled={!columnChoices.length}
+                aria-expanded={columnsOpen}
+                onClick={() => setColumnsOpen((o) => !o)}
+              >
                 <Columns3 /> Columns
               </Button>
               {hasActiveFilters && (
@@ -308,7 +426,7 @@ export function EventsDashboard() {
             {filters.map((f) => (
               <div key={f.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-muted/50 p-2">
                 <Select value={f.key} onValueChange={(v) => updateFilter(f.id, { key: v ?? "" })}>
-                  <SelectTrigger className="w-56 bg-background">
+                  <SelectTrigger className="w-56 bg-background" aria-label="Filter field">
                     <SelectValue placeholder="Field" />
                   </SelectTrigger>
                   <SelectContent>
@@ -320,7 +438,7 @@ export function EventsDashboard() {
                   </SelectContent>
                 </Select>
                 <Select value={f.op} onValueChange={(v) => updateFilter(f.id, { op: (v ?? "contains") as Operator })}>
-                  <SelectTrigger className="w-36 bg-background">
+                  <SelectTrigger className="w-36 bg-background" aria-label="Filter operator">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -336,43 +454,48 @@ export function EventsDashboard() {
                     className="w-56 bg-background"
                     value={f.value}
                     placeholder="Value"
+                    aria-label="Filter value"
                     onChange={(e) => updateFilter(f.id, { value: e.target.value })}
                   />
                 )}
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Remove filter"
-                  onClick={() => setFilters((fs) => fs.filter((x) => x.id !== f.id))}
-                >
+                <Button variant="ghost" size="icon" aria-label="Remove filter" onClick={() => removeFilter(f.id)}>
                   <X />
                 </Button>
               </div>
             ))}
 
             {columnsOpen && (
-              <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-muted/50 p-2">
-                {keyStats.filter(([k]) => !isFixedKey(k)).map(([k, n]) => (
-                  <Badge
-                    key={k}
-                    variant={columns.includes(k) ? "default" : "outline"}
-                    className="cursor-pointer bg-background data-[variant=default]:bg-primary"
-                    onClick={() => toggleColumn(k)}
-                  >
-                    {k} <span className="opacity-60">{n}</span>
-                  </Badge>
-                ))}
+              <div className="space-y-2 rounded-lg bg-muted/50 p-2">
+                {fields && (
+                  <p className="text-xs text-muted-foreground">
+                    Fields and counts come from the newest {fields.sampled} events (at most 5,000).
+                  </p>
+                )}
+                <div className="flex max-h-40 flex-wrap items-center gap-1.5 overflow-auto p-0.5">
+                  {columnChoices.map(({ key, count }) => (
+                    <Badge
+                      key={key}
+                      render={<button type="button" />}
+                      aria-pressed={columns.includes(key)}
+                      variant={columns.includes(key) ? "default" : "outline"}
+                      className="cursor-pointer bg-background aria-pressed:bg-primary"
+                      onClick={() => toggleColumn(key)}
+                    >
+                      {key} <span className="opacity-60">{count}</span>
+                    </Badge>
+                  ))}
+                </div>
               </div>
             )}
           </div>
 
           {/* Bulk actions */}
-          {(selected.size > 0 || events.length > 0) && (
+          {(selected.size > 0 || hasEvents) && (
             <div className="flex items-center justify-between gap-2 border-b bg-muted/30 px-4 py-2 text-sm">
               {selected.size > 0 ? (
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{selected.size} selected</span>
-                  <Button variant="destructive" size="sm" onClick={deleteSelected}>
+                  <Button variant="destructive" size="sm" disabled={busy} onClick={deleteSelected}>
                     <Trash2 /> Delete selected
                   </Button>
                   <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
@@ -381,13 +504,14 @@ export function EventsDashboard() {
                 </div>
               ) : (
                 <span className="text-muted-foreground">
-                  Showing {filtered.length} of {events.length} events
+                  Showing {total} of {storedTotal} events
                 </span>
               )}
               <Button
                 variant="ghost"
                 size="sm"
                 className="text-destructive hover:text-destructive"
+                disabled={busy || !hasEvents}
                 onClick={() => setConfirmClear(true)}
               >
                 <Trash2 /> Clear all
@@ -401,25 +525,20 @@ export function EventsDashboard() {
               <TableRow className="hover:bg-transparent">
                 <TableHead className="w-10 pl-4">
                   <Checkbox
+                    aria-label="Select all on this page"
                     checked={allOnPageSelected}
                     onCheckedChange={(c) =>
                       setSelected((s) => {
                         const n = new Set(s);
-                        pageRows.forEach((r) => (c ? n.add(r.id) : n.delete(r.id)));
+                        rows.forEach((r) => (c ? n.add(r.id) : n.delete(r.id)));
                         return n;
                       })
                     }
                   />
                 </TableHead>
                 <TableHead className="w-8" />
-                <TableHead>
-                  <button
-                    className="inline-flex items-center gap-1 font-medium"
-                    onClick={() => setSortDesc((d) => !d)}
-                  >
-                    Created <ArrowUpDown className="size-3.5 text-muted-foreground" />
-                  </button>
-                </TableHead>
+                <SortHead label="Created" by="createdAt" sort={sort} onSort={toggleSort} />
+                <SortHead label="Occurred" by="occurredAt" sort={sort} onSort={toggleSort} />
                 {FIXED_COLUMNS.map((c) => (
                   <TableHead key={c.id} className="whitespace-nowrap">
                     {c.label}
@@ -434,33 +553,39 @@ export function EventsDashboard() {
                 <TableHead className="w-12 pr-4" />
               </TableRow>
             </TableHeader>
-            <TableBody>
-              {loading ? (
-                <TableRow>
-                  <TableCell colSpan={columns.length + FIXED_COLUMNS.length + 5} className="py-16 text-center text-muted-foreground">
-                    Loading…
+            {/* Dimmed while the rows still answer the previous query. */}
+            <TableBody aria-busy={fetching} className={data && current?.query !== query ? "opacity-60" : undefined}>
+              {!data ? (
+                <TableRow className="hover:bg-transparent">
+                  <TableCell colSpan={colSpan} className="py-16 text-center text-muted-foreground">
+                    {current?.error ? "Events could not be loaded." : "Loading…"}
                   </TableCell>
                 </TableRow>
-              ) : pageRows.length === 0 ? (
+              ) : rows.length === 0 ? (
                 <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={columns.length + FIXED_COLUMNS.length + 5} className="py-16">
+                  <TableCell colSpan={colSpan} className="py-16">
                     <div className="flex flex-col items-center gap-2 text-center">
                       <Inbox className="size-8 text-muted-foreground" />
-                      <div className="font-medium">{events.length ? "No events match your filters" : "No events yet"}</div>
+                      <div className="font-medium">{hasEvents ? "No events match your filters" : "No events yet"}</div>
                       <div className="text-sm text-muted-foreground">
-                        {events.length ? "Try adjusting or resetting the filters." : "POST JSON to /event to see it here."}
+                        {hasEvents
+                          ? "Try adjusting or resetting the filters."
+                          : appId
+                            ? "Send events with this app's key to see them here."
+                            : "POST JSON to /event to see it here."}
                       </div>
                     </div>
                   </TableCell>
                 </TableRow>
               ) : (
-                pageRows.map((r) => {
+                rows.map((r) => {
                   const open = expanded.has(r.id);
                   return (
                     <Fragment key={r.id}>
                       <TableRow data-state={selected.has(r.id) ? "selected" : undefined}>
                         <TableCell className="pl-4">
                           <Checkbox
+                            aria-label="Select event"
                             checked={selected.has(r.id)}
                             onCheckedChange={(c) =>
                               setSelected((s) => {
@@ -478,6 +603,7 @@ export function EventsDashboard() {
                             size="icon"
                             className="size-7"
                             aria-label="Toggle details"
+                            aria-expanded={open}
                             onClick={() =>
                               setExpanded((s) => {
                                 const n = new Set(s);
@@ -490,12 +616,10 @@ export function EventsDashboard() {
                             <ChevronRight className={`transition-transform ${open ? "rotate-90" : ""}`} />
                           </Button>
                         </TableCell>
-                        <TableCell className="whitespace-nowrap" title={r.id}>
-                          <div className="text-sm font-medium">{timeAgo(r.createdAt)}</div>
-                          <div className="text-xs text-muted-foreground">{new Date(r.createdAt).toLocaleString()}</div>
-                        </TableCell>
+                        <TimeCell iso={r.createdAt} title={r.id} />
+                        <TimeCell iso={r.occurredAt} />
                         {FIXED_COLUMNS.map((c) => {
-                          const v = r.flat[fixedKey(r.flat, c) ?? ""];
+                          const v = r.flat[fixedKey(r.flat, c) ?? ""] ?? (c.id === "priority" ? priorityOf(r) : undefined);
                           return (
                             <TableCell
                               key={c.id}
@@ -531,6 +655,7 @@ export function EventsDashboard() {
                             variant="ghost"
                             size="icon"
                             className="size-7 text-muted-foreground hover:text-destructive"
+                            disabled={busy}
                             onClick={() => deleteOne(r.id)}
                             aria-label="Delete event"
                           >
@@ -541,7 +666,7 @@ export function EventsDashboard() {
                       {open && (
                         <TableRow className="bg-muted/30 hover:bg-muted/30">
                           <TableCell />
-                          <TableCell colSpan={columns.length + FIXED_COLUMNS.length + 4} className="whitespace-normal">
+                          <TableCell colSpan={colSpan - 1} className="whitespace-normal">
                             <div className="mb-1 font-mono text-xs text-muted-foreground">id: {r.id}</div>
                             <pre className="overflow-auto rounded-lg border bg-background p-3 font-mono text-xs">
                               {JSON.stringify(r.body, null, 2)}
@@ -564,10 +689,10 @@ export function EventsDashboard() {
                 value={String(pageSize)}
                 onValueChange={(v) => {
                   setPageSize(Number(v));
-                  setPage(0);
+                  setPage(1);
                 }}
               >
-                <SelectTrigger className="w-20">
+                <SelectTrigger className="w-20" aria-label="Rows per page">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -580,15 +705,22 @@ export function EventsDashboard() {
               </Select>
             </div>
             <div className="flex items-center gap-2 text-muted-foreground">
-              Page {safePage + 1} of {pageCount}
-              <Button variant="outline" size="icon" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
+              Page {page} of {data ? pageCount : "—"}
+              <Button
+                variant="outline"
+                size="icon"
+                aria-label="Previous page"
+                disabled={page <= 1}
+                onClick={() => setPage(page - 1)}
+              >
                 <ChevronLeft />
               </Button>
               <Button
                 variant="outline"
                 size="icon"
-                disabled={safePage >= pageCount - 1}
-                onClick={() => setPage(safePage + 1)}
+                aria-label="Next page"
+                disabled={!data || page >= pageCount}
+                onClick={() => setPage(page + 1)}
               >
                 <ChevronRight />
               </Button>
@@ -600,14 +732,17 @@ export function EventsDashboard() {
       <Dialog open={confirmClear} onOpenChange={setConfirmClear}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Clear all events?</DialogTitle>
-            <DialogDescription>This permanently deletes all {events.length} stored events.</DialogDescription>
+            <DialogTitle>Clear all events of {appId ? appName : "all apps"}?</DialogTitle>
+            <DialogDescription>
+              This permanently deletes all {storedTotal} stored events of {appId ? appName : "all apps"}, not only those
+              matching your search and filters.
+            </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmClear(false)}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={clearAll}>
+            <Button variant="destructive" disabled={busy || !data} onClick={clearAll}>
               Clear all
             </Button>
           </DialogFooter>
@@ -618,20 +753,59 @@ export function EventsDashboard() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>New event</DialogTitle>
-            <DialogDescription>Any JSON body. Posted to /event.</DialogDescription>
+            <DialogDescription>Any JSON body. Posted to /event, into the Default app.</DialogDescription>
           </DialogHeader>
           <textarea
+            aria-label="Event body"
             value={newBody}
             onChange={(e) => setNewBody(e.target.value)}
             className="h-48 w-full rounded-md border bg-transparent p-2 font-mono text-sm"
           />
           <DialogFooter>
-            <Button onClick={addEvent}>Create</Button>
+            <Button disabled={busy} onClick={addEvent}>
+              Create
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
   );
+}
+
+function useDebounced<T>(value: T, ms: number) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return debounced;
+}
+
+function SortHead({ label, by, sort, onSort }: { label: string; by: Sort["by"]; sort: Sort; onSort: (by: Sort["by"]) => void }) {
+  const active = sort.by === by;
+  const Icon = !active ? ArrowUpDown : sort.order === "asc" ? ArrowUp : ArrowDown;
+  return (
+    <TableHead aria-sort={active ? (sort.order === "asc" ? "ascending" : "descending") : undefined}>
+      <button className="inline-flex items-center gap-1 font-medium" onClick={() => onSort(by)}>
+        {label} <Icon className={`size-3.5 ${active ? "" : "text-muted-foreground"}`} />
+      </button>
+    </TableHead>
+  );
+}
+
+function TimeCell({ iso, title }: { iso: string; title?: string }) {
+  return (
+    <TableCell className="whitespace-nowrap" title={title}>
+      <div className="text-sm font-medium">{timeAgo(iso)}</div>
+      <div className="text-xs text-muted-foreground">{new Date(iso).toLocaleString()}</div>
+    </TableCell>
+  );
+}
+
+/** `properties.priority`, when it is a plain value. */
+function priorityOf({ properties }: StoredEvent) {
+  const v = properties.priority;
+  return v === null || v === undefined || typeof v === "object" ? undefined : String(v);
 }
 
 function timeAgo(iso: string) {

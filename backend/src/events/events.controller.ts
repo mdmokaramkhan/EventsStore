@@ -1,40 +1,20 @@
-import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { parseRequest } from './event-format.js';
 import { EventsService } from './events.service.js';
-
-const isEmpty = (v: unknown) =>
-  v === undefined || v === null || (typeof v === 'object' && Object.keys(v).length === 0);
-
-const isWrappedBatch = (v: unknown): v is { events: any[]; [k: string]: unknown } =>
-  typeof v === 'object' && v !== null && !Array.isArray(v) && Array.isArray((v as any).events);
+import { parseSearch, readAppId, readParams } from './search-query.js';
 
 @Controller('event')
 export class EventsController {
   constructor(private readonly events: EventsService) {}
 
-  /**
-   * Store any JSON body as an event.
-   * Batches become one stored event per item:
-   *  - a JSON array: every element is an event
-   *  - { ...batchFields, events: [...] }: every item in `events` is an event, with the
-   *    other top-level fields (e.g. batch_id, sent_at) copied into each one
-   */
+  /** Stores one event or a batch. `parseRequest` describes the accepted shapes. */
   @Post()
-  create(@Body() body: unknown) {
-    if (isWrappedBatch(body)) {
-      const { events, ...batchFields } = body;
-      if (events.length === 0) throw new BadRequestException('Batch must contain at least one event');
-      const bad = events.findIndex((e) => isEmpty(e) || typeof e !== 'object' || Array.isArray(e));
-      if (bad !== -1) throw new BadRequestException(`events[${bad}] must be a non-empty JSON object`);
-      return this.events.createMany(events.map((e) => ({ ...batchFields, ...e })));
-    }
-    if (Array.isArray(body)) {
-      const bad = body.findIndex(isEmpty);
-      if (body.length === 0) throw new BadRequestException('Batch must contain at least one event');
-      if (bad !== -1) throw new BadRequestException(`Batch item at index ${bad} must be non-empty JSON`);
-      return this.events.createMany(body);
-    }
-    if (isEmpty(body)) throw new BadRequestException('Request body must be non-empty JSON');
-    return this.events.create(body);
+  async create(@Body() body: unknown, @Headers('x-app-key') key?: string) {
+    const appId = await this.events.appIdFor(key);
+    const createdAt = new Date();
+    const { single, events } = parseRequest(body, key !== undefined, createdAt);
+    const stored = await this.events.create(appId, events, createdAt);
+    return single ? stored[0] : stored;
   }
 
   @Get()
@@ -42,16 +22,29 @@ export class EventsController {
     return this.events.findAll();
   }
 
+  // `search` and `fields` must stay above `:id`.
+  @Get('search')
+  search(@Query() query: Record<string, unknown>) {
+    return this.events.search(parseSearch(query));
+  }
+
+  @Get('fields')
+  fields(@Query() query: Record<string, unknown>) {
+    return this.events.fields(readAppId(readParams(query, ['appId']).appId));
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.events.findOne(id);
   }
 
-  /** DELETE /event -> clear all. DELETE /event?ids=a,b -> delete those. */
+  /** DELETE /event -> clear all. ?appId= clears one app. ?ids=a,b deletes those. */
   @Delete()
   @HttpCode(200)
-  removeMany(@Query('ids') ids?: string) {
-    if (ids === undefined) return this.events.clear();
+  removeMany(@Query() query: Record<string, unknown>) {
+    const { ids, appId } = readParams(query, ['ids', 'appId']);
+    if (ids === undefined) return this.events.clear(readAppId(appId));
+    if (appId !== undefined) throw new BadRequestException('Send ids or appId, not both');
     return this.events.removeMany(ids.split(',').filter(Boolean));
   }
 
