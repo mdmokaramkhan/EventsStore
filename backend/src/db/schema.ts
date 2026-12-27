@@ -55,6 +55,29 @@ CREATE TABLE IF NOT EXISTS identities (
   PRIMARY KEY (app_id, device_id, user_id)
 );
 
+-- ES-002: people and sign-in. Below the tables above, so an older database is upgraded in place.
+CREATE TABLE IF NOT EXISTS users (
+  id uuid PRIMARY KEY,
+  email text NOT NULL UNIQUE,
+  password_hash text,
+  is_admin boolean NOT NULL DEFAULT false,
+  disabled_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- The admin's row. Email and password are filled in from the settings at start.
+INSERT INTO users (id, email, is_admin) VALUES ('00000000-0000-0000-0000-000000000001', 'admin', true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES users (id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL
+);
+
+ALTER TABLE apps ADD COLUMN IF NOT EXISTS owner_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001' REFERENCES users (id);
+ALTER TABLE apps DROP CONSTRAINT IF EXISTS apps_name_key;
+CREATE UNIQUE INDEX IF NOT EXISTS apps_owner_name ON apps (owner_id, name);
+
 CREATE OR REPLACE FUNCTION es_flatten(doc json) RETURNS TABLE (key text, value text)
 LANGUAGE sql IMMUTABLE AS $$
   WITH RECURSIVE t(k, v) AS (

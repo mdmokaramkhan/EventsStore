@@ -1,4 +1,4 @@
-import { HttpException, Injectable, InternalServerErrorException, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, HttpException,Injectable, InternalServerErrorException, Logger, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import pg from 'pg';
 import { SCHEMA } from './schema.js';
 
@@ -42,6 +42,8 @@ export class Db implements OnModuleDestroy {
       return await this.pool.query<T>(sql, params);
     } catch (err: any) {
       if (err instanceof HttpException) throw err;
+      // A taken name or email: not a fault. Callers replace this with their own message.
+      if (err.code === '23505') throw new ConflictException();
       // Only the code is logged: database error messages can quote event data.
       this.logger.error(`db_error code=${err.code ?? 'none'}`);
       // 22, 23, 42 are bad data or bad SQL; anything else is worth a resend.

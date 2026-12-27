@@ -50,9 +50,59 @@ docker volume rm eventsstore-data
 docker rmi postgres:18-alpine
 ```
 
+## Sign-in
+
+Add these to `backend/.env.local` (gitignored), then restart the backend:
+
+| Setting | |
+|---|---|
+| `ADMIN_EMAIL` | needed: the admin's Gmail address |
+| `ADMIN_PASSWORD` | needed: 8-200 characters; put it in quotes if it has `#` |
+| `DASHBOARD_ORIGIN` | optional, default `http://localhost:4002` |
+| `COOKIE_SECURE` | optional, `true` only behind https |
+
+Until the first two are set the admin can't sign in; events are still collected. Changing the password signs the admin out everywhere.
+
+The admin creates users in the dashboard. Each person sees and deletes only the events of their own apps; the admin also manages all apps and their keys. A sign-in lasts 7 days. Ten wrong tries for one email from one address in 15 minutes block further tries until the time passes.
+
+Open the dashboard and the API under the **same hostname** (`localhost` with `localhost`, not `127.0.0.1`), or the browser does not send the sign-in cookie. Over plain http on a network, passwords and cookies can be read in transit, so use https when hosting.
+
+## Back up before upgrading
+
+The backend changes the database itself when it starts. No rows are removed. Save a copy first.
+
+```
+# Homebrew
+"$(brew --prefix postgresql@18)/bin/pg_dump" eventsstore > ~/eventsstore-before-es002.sql
+# Docker
+docker exec eventsstore-db pg_dump -U postgres eventsstore > ~/eventsstore-before-es002.sql
+```
+
+### Restore a backup
+
+> **Warning:** `dropdb` permanently deletes everything now in `eventsstore`, including events received after the backup was made. Check that the backup file exists and is not empty first (`ls -lh ~/eventsstore-before-es002.sql`), and back up the current data under another file name if you may want it.
+
+Stop the backend (`npm run dev`) first, then run the lines for your setup one at a time. Stop if one fails.
+
+```
+# Homebrew
+"$(brew --prefix postgresql@18)/bin/dropdb" eventsstore
+"$(brew --prefix postgresql@18)/bin/createdb" eventsstore
+"$(brew --prefix postgresql@18)/bin/psql" -v ON_ERROR_STOP=1 eventsstore < ~/eventsstore-before-es002.sql
+
+# Docker
+docker exec eventsstore-db dropdb -U postgres eventsstore
+docker exec eventsstore-db createdb -U postgres eventsstore
+docker exec -i eventsstore-db psql -U postgres -v ON_ERROR_STOP=1 eventsstore < ~/eventsstore-before-es002.sql
+```
+
+The next start of this version upgrades the restored database again. To stay on the data as it was before the upgrade, start the older version of the code.
+
 ## Apps and keys
 
-Events sent with a key belong to that app. Events sent without one belong to the **Default** app.
+Events sent with a key belong to that app. Events sent without one belong to the **Default** app, which belongs to the admin.
+
+Create apps and keys on the dashboard's Apps page. From the terminal you can also manage the **admin's** apps only:
 
 ```
 cd backend
@@ -60,7 +110,7 @@ npm run app:create -- "Shop app"              # prints the key once
 npm run app:create -- "Shop app" --new-key    # replaces it; the old key stops working
 ```
 
-Send it as the header `x-app-key: es_...`. A key only says where events go: there is no sign-in, so anyone who can reach port 4000 can read and delete.
+Send it as the header `x-app-key: es_...`. A key only says where events go; it can't read or delete. Sending without a key stays open to anyone who can reach port 4000.
 
 ## Sending events
 
@@ -91,18 +141,35 @@ Also: `401` bad key, `413` over 1 MB, `503` database unreachable (resend later w
 Events are deleted 90 days after they arrive. Device and user ids are kept.
 
 ## API
+
+Every route needs a sign-in except `POST /event`, `POST /auth/login` and `POST /auth/logout`. Every `POST`, `PUT` and `DELETE` except `POST /event` also needs the header `Origin` equal to `DASHBOARD_ORIGIN`, or it answers `403`. "Mine" means events of apps you own.
+
 | Method | Path | |
 |---|---|---|
-| POST | `/event` | store one event or a batch → `201` with the stored event, or an array |
-| GET | `/event` | newest 500 |
-| GET | `/event/search` | one page. Query: `appId`, `page`, `pageSize` (1-100, default 25), `sort` (`createdAt`/`occurredAt`), `order` (`asc`/`desc`), `from`, `to`, `search`, `filters` (URL-encoded JSON `[{"key","op","value"}]`; ops `contains`, `equals`, `not_equals`, `gt`, `lt`, `exists`) → `{ items, total, page, pageSize, stats: { total, last24h, latestAt } }` |
-| GET | `/event/fields?appId=` | body fields in the newest 5,000 events → `{ sampled, fields: [{ key, count }] }` |
+| POST | `/event` | **no sign-in**: store one event or a batch → `201` with the stored event, or an array |
+| POST | `/auth/login` | `{ email, password }` → `{ id, email, isAdmin }` and the cookie `es_session`; `401` wrong, `429` too many tries |
+| POST | `/auth/logout` | ends this sign-in → `204` |
+| GET | `/auth/me` | `{ id, email, isAdmin }`, or `401` |
+| GET | `/event` | my newest 500 |
+| GET | `/event/search` | one page of mine. Query: `appId`, `page`, `pageSize` (1-100, default 25), `sort` (`createdAt`/`occurredAt`), `order` (`asc`/`desc`), `from`, `to`, `search`, `filters` (URL-encoded JSON `[{"key","op","value"}]`; ops `contains`, `equals`, `not_equals`, `gt`, `lt`, `exists`) → `{ items, total, page, pageSize, stats: { total, last24h, latestAt } }` |
+| GET | `/event/fields?appId=` | body fields in my newest 5,000 events → `{ sampled, fields: [{ key, count }] }` |
 | GET | `/event/:id` | one event |
-| GET | `/app` | apps → `[{ id, name, createdAt }]` |
+| POST | `/event/delete` | `{ ids }`, 1-10,000 → `{ deleted }`; ids that aren't mine are skipped |
 | DELETE | `/event/:id` | delete one |
 | DELETE | `/event?ids=a,b` | delete several → `{ deleted }` |
-| DELETE | `/event` | clear all, including device and user ids → `{ deleted }` |
+| DELETE | `/event` | clear all of mine, including device and user ids → `{ deleted }` |
 | DELETE | `/event?appId=` | the same, for one app |
+| GET | `/app` | my apps (admin: all) → `[{ id, name, createdAt, key, ownerId, ownerEmail, mine }]` |
+| POST | `/app` | `{ name }` → `201 { app, key }`; `409` name taken |
+| POST | `/app/:id/key` | owner or admin: new key → `{ app, key }`; the old one stops |
+| POST | `/app/:id/revoke` | owner or admin: stop the key → the app |
+| PUT | `/app/:id/owner` | admin: `{ ownerId }` → the app; its events go with it |
+| POST | `/app/:id/event` | owner: send events from the dashboard, read like `POST /event` without a key |
+| GET | `/user` | admin: `[{ id, email, isAdmin, disabled, appCount, createdAt }]` |
+| POST | `/user` | admin: `{ email, password }` (Gmail) → `201` the user; `409` email taken |
+| PUT | `/user/:id/password` | admin: `{ password }` → `204`, signs them out |
+| POST | `/user/:id/remove-access` | admin: block and sign out; apps, events and keys stay |
+| POST | `/user/:id/restore-access` | admin: allow sign-in again |
 
 A stored event:
 

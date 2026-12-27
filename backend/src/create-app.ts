@@ -1,6 +1,8 @@
-// npm run app:create -- "Shop app" [--new-key]
-import { randomBytes, randomUUID } from 'node:crypto';
+// npm run app:create -- "Shop app" [--new-key]   Creates and changes only the admin's apps.
+import { randomUUID } from 'node:crypto';
+import { ADMIN_ID } from './auth/access.js';
 import { Db } from './db/db.service.js';
+import { newKey as generateKey } from './events/apps.service.js';
 import { hashKey } from './events/event-format.js';
 
 const args = process.argv.slice(2);
@@ -13,18 +15,22 @@ if (!name || name.length > 200 || name === 'Default') {
 }
 
 const db = new Db();
-const key = `es_${randomBytes(24).toString('base64url')}`;
+const key = generateKey();
 try {
   const { rows } = newKey
-    ? await db.query('UPDATE apps SET key_hash = $2, revoked_at = NULL WHERE name = $1 RETURNING id', [name, hashKey(key)])
+    ? await db.query('UPDATE apps SET key_hash = $2, revoked_at = NULL WHERE name = $1 AND owner_id = $3 RETURNING id', [
+        name,
+        hashKey(key),
+        ADMIN_ID,
+      ])
     : await db.query(
-        'INSERT INTO apps (id, name, key_hash) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING RETURNING id',
-        [randomUUID(), name, hashKey(key)],
+        'INSERT INTO apps (id, name, key_hash, owner_id) VALUES ($1, $2, $3, $4) ON CONFLICT (owner_id, name) DO NOTHING RETURNING id',
+        [randomUUID(), name, hashKey(key), ADMIN_ID],
       );
   if (rows[0]) {
     console.log(`App:    ${name}\nApp id: ${rows[0].id}\nKey:    ${key}\nThe key is shown only now. Keep it somewhere safe.`);
   } else {
-    console.error(newKey ? `No app is called "${name}".` : `"${name}" already exists. Add --new-key to replace its key.`);
+    console.error(newKey ? `The admin has no app called "${name}". Users' apps are managed in the dashboard.` : `"${name}" already exists. Add --new-key to replace its key.`);
     process.exitCode = 1;
   }
 } catch (err: any) {

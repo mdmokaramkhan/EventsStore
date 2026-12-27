@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist_Mono, Open_Sans } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "@/components/ui/sonner";
+import { AuthGate } from "@/components/auth";
 
 const openSans = Open_Sans({
   variable: "--font-sans",
@@ -24,7 +25,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="en"
       className={`${openSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col">{children}
+      <body className="min-h-full flex flex-col">
+        <AuthGate>{children}</AuthGate>
         <Toaster />
       </body>
     </html>

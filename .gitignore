@@ -3,3 +3,7 @@ node_modules
 dist
 backend/data/
 .env*.local
+design/
+.DS_Store
+*.tsbuildinfo
+.claude/settings.local.json

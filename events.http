@@ -1,4 +1,57 @@
 @host = http://localhost:4000
+# From the dashboard's Apps page, or: cd backend && npm run app:create -- "Shop app"
+@key = REPLACE_WITH_KEY
+# Your sign-in. Don't commit real values.
+@email = REPLACE_WITH_EMAIL
+@password = REPLACE_WITH_PASSWORD
+# POST (except /event) and DELETE need the dashboard's origin.
+@origin = http://localhost:4002
+
+# Sending events needs no sign-in. Everything else does: run "Sign in" first,
+# and your REST client sends the cookie with the requests after it.
+
+### Sign in
+POST {{host}}/auth/login
+Content-Type: application/json
+Origin: {{origin}}
+
+{ "email": "{{email}}", "password": "{{password}}" }
+
+### Who am I
+GET {{host}}/auth/me
+
+### Create an app (the key is in the answer, only this once)
+POST {{host}}/app
+Content-Type: application/json
+Origin: {{origin}}
+
+{ "name": "Shop app" }
+
+### Send an event for an app (running it twice stores it once)
+POST {{host}}/event
+Content-Type: application/json
+x-app-key: {{key}}
+
+{
+  "eventId": "e-1001",
+  "name": "checkout_started",
+  "occurredAt": "2026-01-05T11:30:00+05:30",
+  "deviceId": "device-001",
+  "screen": "cart",
+  "properties": { "amount": 49.99 }
+}
+
+### List apps
+GET {{host}}/app
+
+### One page of events
+GET {{host}}/event/search?page=1&pageSize=25&sort=occurredAt&order=desc
+
+### Filter on a body field: type equals crash
+GET {{host}}/event/search?filters=%5B%7B%22key%22%3A%22type%22%2C%22op%22%3A%22equals%22%2C%22value%22%3A%22crash%22%7D%5D
+
+### Body fields of recent events
+GET {{host}}/event/fields
 
 ### Create a single event (body can be any JSON)
 POST {{host}}/event
@@ -59,7 +112,7 @@ Content-Type: application/json
   }
 ]
 
-### List all events
+### List events (newest 500)
 GET {{host}}/event
 
 ### Get one event (replace the id)
@@ -67,9 +120,23 @@ GET {{host}}/event/REPLACE_WITH_ID
 
 ### Delete one event (replace the id)
 DELETE {{host}}/event/REPLACE_WITH_ID
+Origin: {{origin}}
 
-### Delete several events
+### Delete many events (up to 10000 ids)
+POST {{host}}/event/delete
+Content-Type: application/json
+Origin: {{origin}}
+
+{ "ids": ["ID_1", "ID_2"] }
+
+### Delete several events (short lists only)
 DELETE {{host}}/event?ids=ID_1,ID_2
+Origin: {{origin}}
 
-### Clear all events
+### Clear all events of my apps
 DELETE {{host}}/event
+Origin: {{origin}}
+
+### Sign out
+POST {{host}}/auth/logout
+Origin: {{origin}}

@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { toast } from "sonner";
 import {
   Activity,
@@ -21,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -34,8 +35,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useAuth } from "@/components/auth";
+import { Shell } from "@/components/shell";
+import { EmptyState, ErrorAlert } from "@/components/shared";
 import {
   api,
+  ApiError,
+  errorMessage,
   FIXED_COLUMNS,
   fixedKey,
   flatten,
@@ -59,9 +65,15 @@ type Sort = { by: "createdAt" | "occurredAt"; order: "asc" | "desc" };
 /** The last answer of `/event/search`, with the request it belongs to. */
 type Result = { request: string; query: string; appId: string; data?: SearchResult; error?: Error };
 
+type Confirm = { kind: "one"; event: StoredEvent } | { kind: "selected" } | { kind: "all" };
+
+/** The filtered app is no longer mine: it was assigned away. */
+const appGone = (e: Error) => e instanceof ApiError && e.message === "Unknown appId";
+
 export function EventsDashboard() {
+  const { me } = useAuth();
   const [appId, setAppId] = useState(""); // "" = all apps
-  const [apps, setApps] = useState<App[]>([]);
+  const [apps, setApps] = useState<App[] | null>(null);
   const [search, setSearch] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -74,8 +86,9 @@ export function EventsDashboard() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [columnsOpen, setColumnsOpen] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [newApp, setNewApp] = useState("");
   const [newBody, setNewBody] = useState('{\n  "type": "example"\n}');
   const [busy, setBusy] = useState(false);
 
@@ -87,6 +100,15 @@ export function EventsDashboard() {
 
   // A failed apps or field-list load gets one retry after a search succeeds; a failed search re-arms it.
   const metaRetry = useRef<"none" | "due" | "used">("none");
+
+  // Only state setters, so the effects below may hold on to an older copy.
+  function leaveApp() {
+    setConfirm(null); // an open "Clear all" or "Delete selected" would now mean something else
+    setAppId("");
+    setSelected(new Set());
+    setPage(1);
+    setMetaTick((n) => n + 1);
+  }
 
   // What is typed waits 300 ms before it is sent.
   const typed = new URLSearchParams();
@@ -121,6 +143,7 @@ export function EventsDashboard() {
       },
       (error: Error) => {
         if (controller.signal.aborted) return;
+        if (appId && appGone(error)) return leaveApp();
         if (metaRetry.current === "used") metaRetry.current = "due";
         // A failed reload keeps the rows; a failed new query must not show the old ones.
         setResult((r) => ({ request, query, appId, error, data: r?.query === query ? r.data : undefined }));
@@ -155,6 +178,7 @@ export function EventsDashboard() {
       },
       (error: Error) => {
         if (controller.signal.aborted) return;
+        if (appId && appGone(error)) return leaveApp();
         setMetaError(error);
         if (metaRetry.current === "none") metaRetry.current = "due";
       },
@@ -163,12 +187,6 @@ export function EventsDashboard() {
   }, [appId, metaTick, isEmpty]);
 
   const loadError = current?.error ?? metaError;
-  const offline = loadError instanceof TypeError; // fetch throws this when nothing answers
-  const errorText = loadError
-    ? offline
-      ? `Could not reach the backend (${loadError.message}). Is it running on port 4000?`
-      : loadError.message
-    : null;
 
   const rows: Row[] = useMemo(() => (data?.items ?? []).map((e) => ({ ...e, flat: flatten(e.body) })), [data]);
 
@@ -182,8 +200,13 @@ export function EventsDashboard() {
     ...columns.filter((k) => !allKeys.includes(k)).map((key) => ({ key, count: 0 })),
   ].filter((f) => !isFixedKey(f.key));
 
-  const appItems = [{ value: ALL_APPS, label: "All apps" }, ...apps.map((a) => ({ value: a.id, label: a.name }))];
-  const appName = apps.find((a) => a.id === appId)?.name;
+  const myApps = (apps ?? []).filter((a) => a.mine);
+  const noApps = !!apps && myApps.length === 0;
+  const myItems = myApps.map((a) => ({ value: a.id, label: a.name }));
+  const appItems = [{ value: ALL_APPS, label: "All apps" }, ...myItems];
+  const appName = myApps.find((a) => a.id === appId)?.name;
+  // The app picked in the dialog, else the filtered one, else the first.
+  const target = myApps.find((a) => a.id === newApp) ?? myApps.find((a) => a.id === appId) ?? myApps[0];
   const total = data?.total ?? 0;
   const storedTotal = data?.stats.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
@@ -237,38 +260,51 @@ export function EventsDashboard() {
       refresh();
       return true;
     } catch (e) {
-      toast.error((e as Error).message);
+      toast.error(errorMessage(e as Error));
+      // Something was deleted or moved meanwhile.
+      if (e instanceof ApiError && e.status === 404) refresh();
       return false;
     } finally {
       setBusy(false);
     }
   }
 
-  const deleteOne = (id: string) =>
-    run(async () => {
-      await api.remove(id);
-      setSelected((s) => {
-        const n = new Set(s);
-        n.delete(id);
-        return n;
-      });
-    }, "Event deleted");
-
-  const deleteSelected = () =>
-    run(async () => {
-      const ids = [...selected];
-      await api.removeMany(ids);
-      setSelected(new Set());
-    }, `Deleted ${selected.size} event(s)`);
-
-  const clearAll = () =>
-    run(async () => {
-      await api.clear(appId);
-      setSelected(new Set());
-      setConfirmClear(false);
-    }, appId ? `All events of ${appName} cleared` : "All events cleared");
+  async function runDelete() {
+    if (!confirm) return;
+    const action = confirm;
+    setBusy(true);
+    try {
+      let message: string;
+      if (action.kind === "one") {
+        await api.remove(action.event.id);
+        setSelected((s) => {
+          const n = new Set(s);
+          n.delete(action.event.id);
+          return n;
+        });
+        message = "Event deleted";
+      } else if (action.kind === "selected") {
+        const { deleted } = await api.removeMany([...selected]);
+        setSelected(new Set());
+        message = `Deleted ${deleted} event(s)`;
+      } else {
+        await api.clear(appId);
+        setSelected(new Set());
+        message = appId ? `All events of ${appName} cleared` : "All events cleared";
+      }
+      toast.success(message);
+      refresh();
+    } catch (e) {
+      toast.error(errorMessage(e as Error));
+      refresh();
+    } finally {
+      setConfirm(null);
+      setBusy(false);
+    }
+  }
 
   async function addEvent() {
+    if (!target) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(newBody);
@@ -276,8 +312,10 @@ export function EventsDashboard() {
       toast.error("Body is not valid JSON");
       return;
     }
-    if (await run(() => api.create(parsed), "Event created in the Default app")) setAddOpen(false);
+    if (await run(() => api.createEvent(target.id, parsed), `Event created in ${target.name}`)) setAddOpen(false);
   }
+
+  const words = confirm && deleteWords(confirm, { selected: selected.size, stored: storedTotal, app: appId ? appName : undefined, isAdmin: me.isAdmin });
 
   const latest = data?.stats.latestAt;
   const stats = [
@@ -288,52 +326,36 @@ export function EventsDashboard() {
   ];
 
   return (
-    <div className="flex h-screen flex-col bg-muted/30">
-      <header className="shrink-0 border-b bg-background">
-        <div className="flex h-14 w-full items-center justify-between gap-3 px-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Database className="size-4" />
-            </div>
-            <span className="font-semibold tracking-tight">Events Store</span>
-            <span
-              className={`ml-2 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${
-                errorText ? "text-destructive" : "text-muted-foreground"
-              }`}
-            >
-              <span
-                className={`size-1.5 rounded-full ${errorText ? "bg-destructive" : result ? "bg-emerald-500" : "bg-muted-foreground"}`}
-              />
-              {errorText ? (offline ? "Offline" : "Error") : result ? "Connected" : "Connecting…"}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <label className="hidden items-center gap-2 text-sm text-muted-foreground sm:flex">
-              <Checkbox checked={autoRefresh} onCheckedChange={(c) => setAutoRefresh(!!c)} />
-              Live
-            </label>
-            <Button variant="outline" size="sm" onClick={refresh}>
-              <RefreshCw /> Refresh
-            </Button>
-            <Button size="sm" onClick={() => setAddOpen(true)}>
-              <Plus /> New event
-            </Button>
-          </div>
-        </div>
-      </header>
-
-      <main className="flex min-h-0 flex-1 flex-col gap-3 p-3">
-        {errorText && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+    <Shell
+      tab="Events"
+      error={loadError}
+      connected={!!result}
+      actions={
+        <>
+          <label className="hidden items-center gap-2 text-sm text-muted-foreground sm:flex">
+            <Checkbox checked={autoRefresh} onCheckedChange={(c) => setAutoRefresh(!!c)} />
+            Live
+          </label>
+          <Button variant="outline" size="sm" aria-label="Refresh" onClick={refresh}>
+            <RefreshCw /> <span className="hidden sm:inline">Refresh</span>
+          </Button>
+          <Button
+            size="sm"
+            aria-label="New event"
+            disabled={!myApps.length}
+            onClick={() => {
+              setNewApp("");
+              setAddOpen(true);
+            }}
           >
-            <span className="min-w-0 break-words">{errorText}</span>
-            <Button variant="outline" size="sm" onClick={refresh}>
-              Try again
-            </Button>
-          </div>
-        )}
+            <Plus /> <span className="hidden sm:inline">New event</span>
+          </Button>
+        </>
+      }
+    >
+      {/* Narrow windows scroll the page; wide ones only the table. */}
+      <main className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3 lg:overflow-hidden">
+        {loadError && <ErrorAlert onRetry={refresh}>{errorMessage(loadError)}</ErrorAlert>}
 
         <section className="grid shrink-0 grid-cols-2 gap-3 lg:grid-cols-4">
           {stats.map((s) => (
@@ -347,7 +369,7 @@ export function EventsDashboard() {
           ))}
         </section>
 
-        <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-card">
+        <section className="flex min-h-[40rem] shrink-0 flex-col overflow-hidden rounded-lg border bg-card lg:min-h-0 lg:flex-1 lg:shrink">
           {/* Toolbar */}
           <div className="space-y-3 border-b p-4">
             <div className="flex flex-wrap items-center gap-2">
@@ -495,7 +517,7 @@ export function EventsDashboard() {
               {selected.size > 0 ? (
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{selected.size} selected</span>
-                  <Button variant="destructive" size="sm" disabled={busy} onClick={deleteSelected}>
+                  <Button variant="destructive" size="sm" disabled={busy} onClick={() => setConfirm({ kind: "selected" })}>
                     <Trash2 /> Delete selected
                   </Button>
                   <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
@@ -512,7 +534,7 @@ export function EventsDashboard() {
                 size="sm"
                 className="text-destructive hover:text-destructive"
                 disabled={busy || !hasEvents}
-                onClick={() => setConfirmClear(true)}
+                onClick={() => setConfirm({ kind: "all" })}
               >
                 <Trash2 /> Clear all
               </Button>
@@ -563,18 +585,33 @@ export function EventsDashboard() {
                 </TableRow>
               ) : rows.length === 0 ? (
                 <TableRow className="hover:bg-transparent">
-                  <TableCell colSpan={colSpan} className="py-16">
-                    <div className="flex flex-col items-center gap-2 text-center">
-                      <Inbox className="size-8 text-muted-foreground" />
-                      <div className="font-medium">{hasEvents ? "No events match your filters" : "No events yet"}</div>
-                      <div className="text-sm text-muted-foreground">
-                        {hasEvents
-                          ? "Try adjusting or resetting the filters."
-                          : appId
+                  <TableCell colSpan={colSpan} className="p-0">
+                    {hasEvents ? (
+                      <EmptyState icon title="No events match your filters" text="Try adjusting or resetting the filters." />
+                    ) : noApps ? (
+                      <EmptyState
+                        icon
+                        title="No events yet"
+                        text="Add an app to get a key, then send events with it."
+                        action={
+                          <Link href="/apps" className={buttonVariants()}>
+                            <Plus /> Add app
+                          </Link>
+                        }
+                      />
+                    ) : (
+                      <EmptyState
+                        icon
+                        title="No events yet"
+                        text={
+                          appId
                             ? "Send events with this app's key to see them here."
-                            : "POST JSON to /event to see it here."}
-                      </div>
-                    </div>
+                            : me.isAdmin
+                              ? "POST JSON to /event to see it here."
+                              : "Send events with one of your apps' keys to see them here."
+                        }
+                      />
+                    )}
                   </TableCell>
                 </TableRow>
               ) : (
@@ -656,7 +693,7 @@ export function EventsDashboard() {
                             size="icon"
                             className="size-7 text-muted-foreground hover:text-destructive"
                             disabled={busy}
-                            onClick={() => deleteOne(r.id)}
+                            onClick={() => setConfirm({ kind: "one", event: r })}
                             aria-label="Delete event"
                           >
                             <Trash2 />
@@ -729,32 +766,48 @@ export function EventsDashboard() {
         </section>
       </main>
 
-      <Dialog open={confirmClear} onOpenChange={setConfirmClear}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Clear all events of {appId ? appName : "all apps"}?</DialogTitle>
-            <DialogDescription>
-              This permanently deletes all {storedTotal} stored events of {appId ? appName : "all apps"}, not only those
-              matching your search and filters.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmClear(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" disabled={busy || !data} onClick={clearAll}>
-              Clear all
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {words && (
+        <Dialog open onOpenChange={(o) => !o && !busy && setConfirm(null)}>
+          <DialogContent showCloseButton={false}>
+            <DialogHeader>
+              <DialogTitle className="break-words">{words.title}</DialogTitle>
+              <DialogDescription className="break-words">{words.text}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={busy} onClick={() => setConfirm(null)}>
+                Cancel
+              </Button>
+              <Button variant="destructive" disabled={busy} onClick={() => void runDelete()}>
+                {busy ? "Deleting…" : words.button}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
 
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>New event</DialogTitle>
-            <DialogDescription>Any JSON body. Posted to /event, into the Default app.</DialogDescription>
+            <DialogDescription>Any JSON body. Posted into the app you pick.</DialogDescription>
           </DialogHeader>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label htmlFor="event-app" className="font-medium">
+              App
+            </label>
+            <Select items={myItems} value={target?.id ?? null} onValueChange={(v) => setNewApp(v ?? "")}>
+              <SelectTrigger id="event-app" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {myItems.map((a) => (
+                  <SelectItem key={a.value} value={a.value}>
+                    {a.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
           <textarea
             aria-label="Event body"
             value={newBody}
@@ -762,14 +815,32 @@ export function EventsDashboard() {
             className="h-48 w-full rounded-md border bg-transparent p-2 font-mono text-sm"
           />
           <DialogFooter>
-            <Button disabled={busy} onClick={addEvent}>
+            <Button disabled={busy || !target} onClick={addEvent}>
               Create
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
+    </Shell>
   );
+}
+
+function deleteWords(confirm: Confirm, { selected, stored, app, isAdmin }: { selected: number; stored: number; app?: string; isAdmin: boolean }) {
+  if (confirm.kind === "one")
+    return { title: "Delete this event?", text: `${confirm.event.name}, ${timeAgo(confirm.event.createdAt)}. This can't be undone.`, button: "Delete" };
+  if (confirm.kind === "selected") {
+    const events = `${selected} event${selected === 1 ? "" : "s"}`;
+    return { title: `Delete ${events}?`, text: "The selected events are deleted for good.", button: `Delete ${events}` };
+  }
+  const own = isAdmin ? "your apps and Default" : "all your apps";
+  return {
+    title: `Clear all events of ${app ?? own}?`,
+    text:
+      !app && isAdmin
+        ? `This permanently deletes all ${stored} stored events of your own apps and Default. Other users' events are not touched.`
+        : `This permanently deletes all ${stored} stored events of ${app ?? "your apps"}, not only those matching your search and filters.`,
+    button: "Clear all",
+  };
 }
 
 function useDebounced<T>(value: T, ms: number) {

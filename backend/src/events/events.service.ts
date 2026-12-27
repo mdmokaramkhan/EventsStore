@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, UnauthorizedException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Db } from '../db/db.service.js';
+import { DEFAULT_APP } from './apps.service.js';
 import { hashKey, type NewEvent } from './event-format.js';
 import { isUuid, type Filter, type SearchQuery } from './search-query.js';
 
@@ -21,7 +22,6 @@ export interface StoredEvent {
   properties: Record<string, unknown>;
 }
 
-const DEFAULT_APP = '00000000-0000-0000-0000-000000000000';
 const RETENTION_MS = 90 * 24 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const CLEANUP_CHUNK = 10_000;
@@ -74,6 +74,9 @@ WITH input AS (
 )
 SELECT * FROM ins`;
 
+/** The only events a person may see or delete: those of apps they own. */
+const ownedBy = (param: string) => `app_id IN (SELECT id FROM apps WHERE owner_id = ${param})`;
+
 /** SQL for one filter on the flattened `body`. Text compare ignores case; a missing field matches only `not_equals`. */
 function filterSql({ key, op, value }: Filter, add: (v: unknown) => string) {
   const field = `SELECT 1 FROM es_flatten(body) f WHERE f.key = ${add(key)}`;
@@ -116,11 +119,6 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     return rows[0].id;
   }
 
-  async apps() {
-    const { rows } = await this.db.query('SELECT id, name, created_at FROM apps ORDER BY name');
-    return rows.map((r) => ({ id: r.id, name: r.name, createdAt: r.created_at.toISOString() }));
-  }
-
   /** Returns one event per input, in order. A repeated eventId returns the first one stored. */
   async create(appId: string, events: NewEvent[], createdAt: Date): Promise<StoredEvent[]> {
     const input = events.map((e) => ({
@@ -147,50 +145,59 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     return events.map((e) => stored.get(e.eventId)!);
   }
 
-  async findAll(): Promise<StoredEvent[]> {
-    const { rows } = await this.db.query('SELECT * FROM events ORDER BY received_at DESC, seq DESC LIMIT 500');
+  private async checkApp(appId: string, userId: string) {
+    const app = await this.db.query('SELECT 1 FROM apps WHERE id = $1 AND owner_id = $2', [appId, userId]);
+    if (!app.rowCount) throw new BadRequestException('Unknown appId');
+  }
+
+  async findAll(userId: string): Promise<StoredEvent[]> {
+    const { rows } = await this.db.query(
+      `SELECT * FROM events WHERE ${ownedBy('$1')} ORDER BY received_at DESC, seq DESC LIMIT 500`,
+      [userId],
+    );
     return rows.map(toEvent);
   }
 
-  findOne(id: string) {
-    return this.one('SELECT * FROM events WHERE id = $1', id);
+  findOne(id: string, userId: string) {
+    return this.one(`SELECT * FROM events WHERE id = $1 AND ${ownedBy('$2')}`, id, userId);
   }
 
-  remove(id: string) {
-    return this.one('DELETE FROM events WHERE id = $1 RETURNING *', id);
+  remove(id: string, userId: string) {
+    return this.one(`DELETE FROM events WHERE id = $1 AND ${ownedBy('$2')} RETURNING *`, id, userId);
   }
 
-  private async one(sql: string, id: string): Promise<StoredEvent> {
-    const row = isUuid(id) ? (await this.db.query(sql, [id])).rows[0] : undefined;
+  private async one(sql: string, id: string, userId: string): Promise<StoredEvent> {
+    const row = isUuid(id) ? (await this.db.query(sql, [id, userId])).rows[0] : undefined;
     if (!row) throw new NotFoundException(`Event ${id} not found`);
     return toEvent(row);
   }
 
-  async removeMany(ids: string[]): Promise<{ deleted: number }> {
-    const { rowCount } = await this.db.query('DELETE FROM events WHERE id = ANY($1::uuid[])', [ids.filter(isUuid)]);
+  async removeMany(ids: string[], userId: string): Promise<{ deleted: number }> {
+    const { rowCount } = await this.db.query(`DELETE FROM events WHERE id = ANY($1::uuid[]) AND ${ownedBy('$2')}`, [
+      ids.filter(isUuid),
+      userId,
+    ]);
     return { deleted: rowCount ?? 0 };
   }
 
-  /** Deletes events, devices and identities: everything, or one app's. */
-  async clear(appId?: string): Promise<{ deleted: number }> {
-    if (appId !== undefined) {
-      const app = await this.db.query('SELECT 1 FROM apps WHERE id = $1', [appId]);
-      if (!app.rowCount) throw new BadRequestException('Unknown appId');
-    }
-    const where = appId === undefined ? '' : 'WHERE app_id = $1';
+  /** Deletes events, devices and identities: of all my apps, or one of them. */
+  async clear(userId: string, appId?: string): Promise<{ deleted: number }> {
+    if (appId !== undefined) await this.checkApp(appId, userId);
+    const where = `WHERE ${ownedBy('$1')}${appId === undefined ? '' : ' AND app_id = $2'}`;
     const { rows } = await this.db.query(
       `WITH d AS (DELETE FROM devices ${where}), i AS (DELETE FROM identities ${where}),
         e AS (DELETE FROM events ${where} RETURNING 1)
       SELECT count(*)::int AS deleted FROM e`,
-      appId === undefined ? [] : [appId],
+      appId === undefined ? [userId] : [userId, appId],
     );
     return { deleted: rows[0].deleted };
   }
 
-  async search(q: SearchQuery) {
+  async search(q: SearchQuery, userId: string) {
+    if (q.appId) await this.checkApp(q.appId, userId);
     const params: unknown[] = [];
     const add = (v: unknown) => `$${params.push(v)}`;
-    const where: string[] = [];
+    const where = [ownedBy(add(userId))];
     if (q.appId) where.push(`app_id = ${add(q.appId)}`);
     if (q.from) where.push(`received_at >= ${add(q.from.toISOString())}`);
     if (q.to) where.push(`received_at <= ${add(q.to.toISOString())}`);
@@ -199,7 +206,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       where.push(`strpos(lower((id::text || ' ' || body::text) COLLATE "und-x-icu"), lower(${term})) > 0`);
     }
     for (const filter of q.filters) where.push(filterSql(filter, add));
-    const matching = `FROM events ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+    const matching = `FROM events WHERE ${where.join(' AND ')}`;
 
     // Both come from fixed lists, never from the request text.
     const direction = q.order === 'asc' ? 'ASC' : 'DESC';
@@ -214,8 +221,8 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
       this.db.query(`SELECT count(*)::int AS total ${matching}`, params),
       this.db.query(
         `SELECT count(*)::int AS total, (count(*) FILTER (WHERE received_at >= $1))::int AS last24h,
-          max(received_at) AS latest FROM events ${q.appId ? 'WHERE app_id = $2' : ''}`,
-        [new Date(Date.now() - DAY_MS).toISOString(), ...(q.appId ? [q.appId] : [])],
+          max(received_at) AS latest FROM events WHERE ${ownedBy('$2')}${q.appId ? ' AND app_id = $3' : ''}`,
+        [new Date(Date.now() - DAY_MS).toISOString(), userId, ...(q.appId ? [q.appId] : [])],
       ),
     ]);
     const s = stats.rows[0];
@@ -228,17 +235,18 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async fields(appId?: string) {
+  async fields(userId: string, appId?: string) {
+    if (appId) await this.checkApp(appId, userId);
     const { rows } = await this.db.query(
       `WITH s AS (
-        SELECT body FROM events ${appId ? 'WHERE app_id = $1' : ''} ORDER BY received_at DESC, seq DESC LIMIT 5000
+        SELECT body FROM events WHERE ${ownedBy('$1')}${appId ? ' AND app_id = $2' : ''} ORDER BY received_at DESC, seq DESC LIMIT 5000
       )
       SELECT (SELECT count(*)::int FROM s) AS sampled,
         (SELECT coalesce(json_agg(x), '[]') FROM (
           SELECT f.key, count(*)::int AS count FROM s, es_flatten(s.body) f
           GROUP BY f.key ORDER BY count(*) DESC, f.key COLLATE "C"
         ) x) AS fields`,
-      appId ? [appId] : [],
+      appId ? [userId, appId] : [userId],
     );
     return rows[0] as { sampled: number; fields: { key: string; count: number }[] };
   }
@@ -258,6 +266,7 @@ export class EventsService implements OnModuleInit, OnModuleDestroy {
         total += deleted;
       } while (deleted === CLEANUP_CHUNK);
       if (total) this.logger.log(`events_cleanup deleted=${total}`);
+      await this.db.query('DELETE FROM sessions WHERE expires_at < now()');
     } catch {
       this.logger.warn('events_cleanup failed, next try in 24 hours');
     }
